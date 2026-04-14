@@ -97,7 +97,7 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
   private Configuration conf;
 
   private Map<String, Float> hostSpecificMaxInterval = new HashMap<>();
-  
+
   private Map<String, Float> hostSpecificMinInterval = new HashMap<>();
 
   @Override
@@ -115,7 +115,7 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
     SYNC_DELTA_RATE = conf.getFloat(
         "db.fetch.schedule.adaptive.sync_delta_rate", 0.2f);
     try {
-      setHostSpecificIntervals("adaptive-host-specific-intervals.txt", 
+      setHostSpecificIntervals("adaptive-host-specific-intervals.txt",
           MIN_INTERVAL, MAX_INTERVAL);
     } catch (IOException e) {
       LOG.error("Failed reading the configuration file:", e);
@@ -170,8 +170,12 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
       String maxInt = parts[2].trim();
 
       // "0" and "default" both mean `use default interval`; normalize to "0".
-      if (minInt.equalsIgnoreCase("default")) { minInt = "0"; }
-      if (maxInt.equalsIgnoreCase("default")) { maxInt = "0"; }
+      if (minInt.equalsIgnoreCase("default")) {
+        minInt = "0";
+      }
+      if (maxInt.equalsIgnoreCase("default")) {
+        maxInt = "0";
+      }
 
       // Convert intervals to float and ignore the line in case of failure.
       float m, M;
@@ -269,7 +273,7 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
     String host;
     try {
       host = getHostName(url.toString());
-    } catch (URISyntaxException e){
+    } catch (URISyntaxException e) {
       return null;
     }
     if (!hostSpecificMaxInterval.containsKey(host)) {
@@ -292,13 +296,57 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
     String host;
     try {
       host = getHostName(url.toString());
-    } catch (URISyntaxException e){
+    } catch (URISyntaxException e) {
       return null;
     }
     if (!hostSpecificMinInterval.containsKey(host)) {
       return null;
     }
     return hostSpecificMinInterval.get(host);
+  }
+
+  // Adjust the fetch interval based on the page modification state.//
+  private float adjustIntervalByState(float interval, int state) {
+    switch (state) {
+      case FetchSchedule.STATUS_MODIFIED:
+        return interval * (1.0f - DEC_RATE);
+      case FetchSchedule.STATUS_NOTMODIFIED:
+        return interval * (1.0f + INC_RATE);
+      case FetchSchedule.STATUS_UNKNOWN:
+      default:
+        return interval;
+    }
+  }
+
+  // Apply sync delta logic to compute the reference time for scheduling.
+  // Synchronizes fetch times with content change times. //
+
+  private long computeSyncDeltaRefTime(float interval, long fetchTime,
+      long modifiedTime, float maxInterval) {
+    long delta = (fetchTime - modifiedTime);
+    long offset = Math.round(delta * SYNC_DELTA_RATE);
+    long maxIntervalMillis = (long) maxInterval * 1000L;
+    if (LOG.isTraceEnabled()) {
+      LOG.trace("delta (days): {}; offset (days): {}; maxInterval (days): {}",
+          Duration.ofMillis(delta).toDays(), Duration.ofMillis(offset).toDays(),
+          Duration.ofMillis(maxIntervalMillis).toDays());
+    }
+    if (delta > 0 && offset > maxIntervalMillis) {
+      offset = offset / delta * maxIntervalMillis;
+    }
+    return fetchTime - offset;
+  }
+
+  // Clamp the interval to stay within [minInterval, maxInterval].
+  //
+  private float clampInterval(float interval, float minInterval,
+      float maxInterval) {
+    if (interval < minInterval) {
+      return minInterval;
+    } else if (interval > maxInterval) {
+      return maxInterval;
+    }
+    return interval;
   }
 
   @Override
@@ -322,46 +370,24 @@ public class AdaptiveFetchSchedule extends AbstractFetchSchedule {
     } else {
       if (modifiedTime <= 0)
         modifiedTime = fetchTime;
-      switch (state) {
-      case FetchSchedule.STATUS_MODIFIED:
-        interval *= (1.0f - DEC_RATE);
+
+      interval = adjustIntervalByState(interval, state);
+      if (state == FetchSchedule.STATUS_MODIFIED)
         modifiedTime = fetchTime;
-        break;
-      case FetchSchedule.STATUS_NOTMODIFIED:
-        interval *= (1.0f + INC_RATE);
-        break;
-      case FetchSchedule.STATUS_UNKNOWN:
-        break;
-      }
 
       // Ensure the interval does not fall outside of bounds
       float minInterval = (getCustomMinInterval(url) != null) ? getCustomMinInterval(url) : MIN_INTERVAL;
       float maxInterval = (getCustomMaxInterval(url) != null) ? getCustomMaxInterval(url) : MAX_INTERVAL;
-      
+
       if (SYNC_DELTA) {
         // try to synchronize with the time of change
         long delta = (fetchTime - modifiedTime);
         if (delta > (interval * 1000))
           interval = delta / 1000L;
-        // offset: a fraction (sync_delta_rate) of the difference between the last modification time, and the last fetch time.
-        long offset = Math.round(delta * SYNC_DELTA_RATE);
-        long maxIntervalMillis = (long) maxInterval * 1000L;
-        if (LOG.isTraceEnabled()) {
-          LOG.trace("delta (days): {}; offset (days): {}; maxInterval (days): {}", 
-              Duration.ofMillis(delta).toDays(), Duration.ofMillis(offset).toDays(), Duration.ofMillis(maxIntervalMillis).toDays());
-        }
-        // convert the offset to a ratio of max interval: avoid next fetchTime in the past, and mimic fetches within max interval
-        if (delta > 0 && offset > maxIntervalMillis) {
-          offset = offset / delta * maxIntervalMillis; // ex: 9/30*7 = 2.1
-        }
-        refTime = fetchTime - offset;
+        refTime = computeSyncDeltaRefTime(interval, fetchTime, modifiedTime, maxInterval);
       }
 
-      if (interval < minInterval) {
-        interval = minInterval;
-      } else if (interval > maxInterval) {
-        interval = maxInterval;
-      }
+      interval = clampInterval(interval, minInterval, maxInterval);
     }
 
     datum.setFetchInterval(interval);
